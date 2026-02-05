@@ -6,27 +6,39 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 # Pick newest CSV in THIS folder (prefers cdr__*.csv)
-candidates = glob.glob(os.path.join(HERE, "cdr__*.csv")) + glob.glob(os.path.join(HERE, "*.csv"))
+EXPORT_DIR = os.path.join(HERE, "export")
+
+candidates = (
+    glob.glob(os.path.join(EXPORT_DIR, "cdr__*.csv")) +
+    glob.glob(os.path.join(EXPORT_DIR, "*.csv"))
+)
 if not candidates:
-    raise FileNotFoundError(f"No CSV files found in {HERE}")
+    raise FileNotFoundError(f"No CSV files found in {EXPORT_DIR}")
 
 SRC = max(candidates, key=os.path.getmtime)
+
+
 OUT = os.path.join(HERE, "call-details.html")
 
+# Read CSV (low_memory=False avoids mixed-type DtypeWarning + is more consistent)
 df = pd.read_csv(SRC, low_memory=False)
 
-# Parse + normalize
+# ----------------------------
+# Time normalization (PST seam)
+# ----------------------------
+# Parse the exported calldate
 df["calldate"] = pd.to_datetime(df.get("calldate"), errors="coerce")
 df["calldate_pst"] = df["calldate"]
 
 # Fix timezone seam:
-# Before 2026-02-04 16:16 the PBX was effectively UTC-06; PST is UTC-08 => subtract 2 hours.
+# Before 2026-02-04 ~16:16 the PBX was effectively UTC-06; PST is UTC-08 => subtract 2 hours.
+# A small buffer is used to avoid misclassifying rows written during the change.
 SEAM = pd.Timestamp("2026-02-04 16:20:00")
 PRE_SEAM_SHIFT_HOURS = 2
-
 mask = df["calldate"].notna() & (df["calldate"] < SEAM)
 df.loc[mask, "calldate_pst"] = df.loc[mask, "calldate"] - pd.Timedelta(hours=PRE_SEAM_SHIFT_HOURS)
 
+# Numeric columns
 for c in ["duration", "billsec"]:
     if c in df.columns:
         df[c] = pd.to_numeric(df[c], errors="coerce").fillna(0)
@@ -71,6 +83,7 @@ def agg_disposition(s):
     if "FAILED" in u: return "FAILED"
     return s.astype(str).value_counts().index[0] if len(s) else "UNKNOWN"
 
+# Representative row per callkey (using PST-normalized time for ordering)
 df_sorted = df.sort_values(
     by=["_callkey", "_disp_rank", "billsec", "duration", "calldate_pst"],
     ascending=[True, False, False, False, False],
@@ -78,6 +91,7 @@ df_sorted = df.sort_values(
 )
 rep = df_sorted.groupby("_callkey", as_index=False).first()
 
+# Aggregate call stats
 agg = df.groupby("_callkey").agg(
     billsec_max=("billsec", "max"),
     duration_max=("duration", "max"),
@@ -87,10 +101,11 @@ agg = df.groupby("_callkey").agg(
 
 calls = rep.merge(agg, on="_callkey", how="left")
 
-# defensive: make sure calldate_pst survived the merge
+# Defensive: make sure calldate_pst survived merge
 if "calldate_pst" not in calls.columns:
     calls["calldate_pst"] = calls["calldate"]
 
+# Display columns
 calls["calldate_pst_display"] = calls["calldate_pst"].dt.strftime("%Y-%m-%d %H:%M:%S")
 calls["duration_display"] = calls["duration_max"].fillna(0).astype(int)
 calls["billsec_display"] = calls["billsec_max"].fillna(0).astype(int)
@@ -107,9 +122,15 @@ def fmt_dt(x):
 
 time_range_display = f"{fmt_dt(t_min)} to {fmt_dt(t_max)}"
 
-# Time-of-day counts
+# Time-of-day counts (deduped, PST-normalized)
 calls["hour"] = calls["calldate_pst"].dt.hour
-hour_counts = calls["hour"].value_counts().reindex(range(24), fill_value=0).astype(int)
+hour_counts_full = calls["hour"].value_counts().reindex(range(24), fill_value=0).astype(int)
+
+# Focus window (7AM–7PM)
+BUSY_START = 7
+BUSY_END = 19  # inclusive (19:00 hour)
+busy_hours = list(range(BUSY_START, BUSY_END + 1))
+hour_counts_busy = [int(hour_counts_full.loc[h]) for h in busy_hours]
 
 # Summary
 total_calls = int(len(calls))
@@ -117,11 +138,18 @@ answered = int((calls["disposition_display"].str.upper() == "ANSWERED").sum())
 missed = int(total_calls - answered)
 total_talk = int(calls["billsec_display"].sum())
 avg_talk = float(calls["billsec_display"].mean() if total_calls else 0.0)
-peak_hour = int(hour_counts.idxmax()) if total_calls else 0
-peak_hour_calls = int(hour_counts.max()) if total_calls else 0
+
+# Peak hour within busy window
+busy_peak_idx = int(np.argmax(hour_counts_busy)) if hour_counts_busy else 0
+busy_peak_hour = busy_hours[busy_peak_idx] if hour_counts_busy else BUSY_START
+busy_peak_calls = hour_counts_busy[busy_peak_idx] if hour_counts_busy else 0
 
 top_callers = calls["caller_name"].value_counts().head(10)
 top_dsts = calls["dst"].astype(str).value_counts().head(10)
+
+# Limit table rows for large datasets (keeps browser fast)
+MAX_ROWS = 2000
+calls_for_table = calls.sort_values("calldate_pst", ascending=False).head(MAX_ROWS)
 
 payload = {
     "meta": {
@@ -130,18 +158,24 @@ payload = {
         "generated": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "raw_rows": int(len(df)),
         "deduped_calls": total_calls,
+        "deduped_calls_total": int(len(calls)),
+        "table_rows": int(len(calls_for_table)),
         "answered": answered,
         "missed": missed,
         "total_talk_sec": total_talk,
         "avg_talk_sec": avg_talk,
-        "peak_hour": peak_hour,
-        "peak_hour_calls": peak_hour_calls,
         "time_range": time_range_display,
+        "seam_note": "",
+        "busy_window": f"{BUSY_START:02d}:00–{BUSY_END:02d}:59",
+        "busy_peak_hour": busy_peak_hour,
+        "busy_peak_calls": busy_peak_calls,
     },
-    "hour_counts": hour_counts.astype(int).tolist(),
+    "hour_counts_full": hour_counts_full.astype(int).tolist(),
+    "busy_hours": busy_hours,
+    "hour_counts_busy": hour_counts_busy,
     "top_callers": [{"label": k, "value": int(v)} for k, v in top_callers.items()],
     "top_dsts": [{"label": k, "value": int(v)} for k, v in top_dsts.items()],
-    "records": [],
+    "records": []
 }
 
 # Human table columns only
@@ -156,19 +190,14 @@ show_cols = [
     "billsec_display",
 ]
 for c in show_cols:
-    if c not in calls.columns:
-        calls[c] = ""
-payload["records"] = calls[show_cols].fillna("").to_dict(orient="records")
-MAX_ROWS = 2000
-calls_for_table = calls.sort_values("calldate_pst", ascending=False).head(MAX_ROWS)
+    if c not in calls_for_table.columns:
+        calls_for_table[c] = ""
+
 payload["records"] = calls_for_table[show_cols].fillna("").to_dict(orient="records")
-payload["meta"]["table_rows"] = int(len(calls_for_table))
-payload["meta"]["deduped_calls_total"] = int(len(calls))
 
-# IMPORTANT:
-# We do NOT use Python str.format() on this HTML because the CSS/JS contains many { } braces.
-# Instead, we use sentinel tokens and .replace().
-
+# ----------------------------
+# HTML (token replacement)
+# ----------------------------
 HTML_TEMPLATE = r'''<!doctype html>
 <html lang="en">
 <head>
@@ -225,7 +254,7 @@ HTML_TEMPLATE = r'''<!doctype html>
   .kpi .hint { margin-top: 4px; font-size: 12px; color: var(--muted); }
   .chart {
     width: 100%;
-    height: 300px;
+    height: 320px;
     border-radius: 12px;
     background: #fff;
     border: 1px solid var(--line);
@@ -328,11 +357,13 @@ HTML_TEMPLATE = r'''<!doctype html>
     <div>
       <h1>__TITLE__</h1>
       <div class="sub">Range: __TIME_RANGE__</div>
+      <div class="sub small">__SEAM_NOTE__</div>
     </div>
     <div class="meta-right">
       <div>Generated: __GENERATED__</div>
       <div>Source: __SOURCE__</div>
       <div>Raw rows: __RAW_ROWS__ • Deduped calls: __CALLS__</div>
+      <div>Chart window: __BUSY_WINDOW__</div>
     </div>
   </header>
 
@@ -343,9 +374,9 @@ HTML_TEMPLATE = r'''<!doctype html>
     </div>
 
     <div class="card">
-      <h2>Call volume by time of day (deduped)</h2>
+      <h2>Call volume by time of day (PST)</h2>
       <div class="chart" id="chartHour"></div>
-      <div class="muted small" style="margin-top:8px;">Counts are labeled on each bar. Hours are shown along the bottom.</div>
+      <div class="muted small" style="margin-top:8px;">Chart focuses on __BUSY_WINDOW__. Counts are labeled on bars.</div>
 
       <div class="lists">
         <div>
@@ -373,7 +404,7 @@ HTML_TEMPLATE = r'''<!doctype html>
         <table id="tbl">
           <thead>
             <tr>
-              <th data-k="calldate_pst_display">Time<span class="sort" id="s_calldate_pst_display"></span></th>
+              <th data-k="calldate_pst_display">Time (PST)<span class="sort" id="s_calldate_pst_display"></span></th>
               <th data-k="caller_name">Caller<span class="sort" id="s_caller_name"></span></th>
               <th data-k="src">Src<span class="sort" id="s_src"></span></th>
               <th data-k="dst">Dst<span class="sort" id="s_dst"></span></th>
@@ -388,7 +419,7 @@ HTML_TEMPLATE = r'''<!doctype html>
       </div>
 
       <div class="muted small" style="margin-top:10px;">
-        Dedupe logic: grouped by uniqueid when present; picks the best leg (ANSWERED &gt; others, then max talk time), and aggregates disposition per call.
+        Dedupe: grouped by uniqueid when present; picks the best leg (ANSWERED &gt; others, then max talk time), and aggregates disposition per call. Table shows most recent __TABLE_ROWS__ calls for performance.
       </div>
     </div>
   </section>
@@ -418,17 +449,18 @@ function dispositionTag(d) {
   return `<span class="tag">${v || 'UNKNOWN'}</span>`;
 }
 
-function svgBarChartWithAxisAndLabels(container, valuesByHour) {
+function svgBarChartWithAxisAndLabels(container, labels, values) {
   const el = document.getElementById(container);
   const width = el.clientWidth || 900;
-  const height = el.clientHeight || 300;
+  const height = el.clientHeight || 320;
 
   const padL = 44, padR = 16, padT = 22, padB = 36;
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  const max = Math.max(1, ...valuesByHour);
-  const barW = plotW / 24;
+  const max = Math.max(1, ...values);
+  const n = Math.max(1, values.length);
+  const barW = plotW / n;
   const gap = Math.min(6, barW * 0.25);
 
   const ticks = 4;
@@ -444,14 +476,16 @@ function svgBarChartWithAxisAndLabels(container, valuesByHour) {
   }
 
   let bars = '';
-  valuesByHour.forEach((val, hr) => {
-    const x = padL + hr * barW + gap/2;
+  values.forEach((val, i) => {
+    const x = padL + i * barW + gap/2;
     const bw = Math.max(6, barW - gap);
     const h = (val / max) * plotH;
     const y = padT + plotH - h;
 
-    const showLabel = (val > 0) || (hr % 6 === 0);
+    const showLabel = (val > 0) || (i % 6 === 0);
     const labelY = Math.max(12, y - 6);
+
+    const lbl = labels[i] ?? '';
 
     bars += `
       <g>
@@ -460,8 +494,8 @@ function svgBarChartWithAxisAndLabels(container, valuesByHour) {
         ${ showLabel ? `<text x="${x + bw/2}" y="${labelY}" text-anchor="middle"
             font-size="11" fill="#111"
             font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace">${val}</text>` : '' }
-        ${(hr % 2 === 0) ? `<text x="${x + bw/2}" y="${height - 10}" text-anchor="middle"
-            font-size="10" fill="#333">${String(hr).padStart(2,'0')}</text>` : '' }
+        <text x="${x + bw/2}" y="${height - 10}" text-anchor="middle"
+            font-size="10" fill="#333">${lbl}</text>
       </g>
     `;
   });
@@ -480,11 +514,11 @@ function svgBarChartWithAxisAndLabels(container, valuesByHour) {
 function renderKpis() {
   const m = REPORT.meta;
   const kpis = [
-    { label: 'Total Calls', value: m.deduped_calls, hint: 'Deduped calls' },
+    { label: 'Total Calls', value: m.deduped_calls, hint: 'Deduped calls (all time)' },
     { label: 'Answered', value: m.answered, hint: 'Calls with any answered leg' },
-    { label: 'Missed', value: m.missed, hint: 'Deduped - Answered' },
+    { label: 'Missed', value: m.missed, hint: 'Answered' },
     { label: 'Total Talk Time', value: fmtHMS(m.total_talk_sec), hint: 'Sum of talk seconds' },
-    { label: 'Peak Hour', value: String(m.peak_hour).padStart(2,'0') + ':00', hint: `${m.peak_hour_calls} calls` },
+    { label: 'Peak Hour', value: String(m.busy_peak_hour).padStart(2,'0') + ':00', hint: `${m.busy_peak_calls} calls` },
   ];
   document.getElementById('kpis').innerHTML = kpis.map(k => `
     <div class="kpi">
@@ -601,7 +635,7 @@ function bindFilters() {
   });
 
   document.getElementById('exportCsv').addEventListener('click', () => {
-    const headers = ['Time','Caller','Src','Dst','DID','Disposition','Dur','Talk'];
+    const headers = ['Time(PST)','Caller','Src','Dst','DID','Disposition','Dur','Talk'];
     const lines = [headers.join(',')];
     currentRows.forEach(r => {
       const row = [
@@ -629,7 +663,8 @@ function bindFilters() {
 }
 
 function initCharts() {
-  svgBarChartWithAxisAndLabels('chartHour', REPORT.hour_counts);
+  const labels = REPORT.busy_hours.map(h => String(h).padStart(2,'0'));
+  svgBarChartWithAxisAndLabels('chartHour', labels, REPORT.hour_counts_busy);
 }
 window.addEventListener('resize', initCharts);
 
@@ -646,10 +681,13 @@ renderTable();
 html = (HTML_TEMPLATE
         .replace("__TITLE__", payload["meta"]["title"])
         .replace("__TIME_RANGE__", payload["meta"]["time_range"])
+        .replace("__SEAM_NOTE__", payload["meta"]["seam_note"])
+        .replace("__BUSY_WINDOW__", payload["meta"]["busy_window"])
         .replace("__GENERATED__", payload["meta"]["generated"])
         .replace("__SOURCE__", payload["meta"]["source_file"])
         .replace("__RAW_ROWS__", str(payload["meta"]["raw_rows"]))
         .replace("__CALLS__", str(payload["meta"]["deduped_calls"]))
+        .replace("__TABLE_ROWS__", str(payload["meta"]["table_rows"]))
         .replace("__PAYLOAD_JSON__", json.dumps(payload, ensure_ascii=False))
 )
 
