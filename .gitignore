@@ -1,0 +1,14 @@
+# --- Ignore CSV and HTML files ---
+*.csv
+*.html
+
+# --- Mac Hidden Junk ---
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# --- Other Mac Trash ---
+.Spotlight-V100
+.Trashes
+
