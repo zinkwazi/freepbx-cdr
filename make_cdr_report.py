@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-import os, glob, re, json, datetime as dt
+#
+# Usage:
+#   ./cdr_report.py cdr-Q2-2026.csv          (writes cdr-Q2-2026.html)
+#   ./cdr_report.py --latest                 (old behavior: newest CSV in ./export)
+#   ./cdr_report.py -h                       (help)
+#
+import os, glob, re, json, argparse, datetime as dt
 import pandas as pd
 import numpy as np
 
@@ -8,17 +14,35 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # Pick newest CSV in THIS folder (prefers cdr__*.csv)
 EXPORT_DIR = os.path.join(HERE, "export")
 
-candidates = (
-    glob.glob(os.path.join(EXPORT_DIR, "cdr__*.csv")) +
-    glob.glob(os.path.join(EXPORT_DIR, "*.csv"))
+ap = argparse.ArgumentParser(
+    description="Generate call-details.html report from a FreePBX CDR CSV export. "
+                "An input CSV is required unless --latest is used."
 )
-if not candidates:
-    raise FileNotFoundError(f"No CSV files found in {EXPORT_DIR}")
+ap.add_argument("csv", nargs="?", default=None,
+                help="Path to input CDR CSV file (required unless --latest is given)")
+ap.add_argument("--latest", action="store_true",
+                help="Ignore the csv argument and use the newest CSV in {} (prefers cdr__*.csv)".format(EXPORT_DIR))
+args = ap.parse_args()
 
-SRC = max(candidates, key=os.path.getmtime)
+if args.latest:
+    candidates = (
+        glob.glob(os.path.join(EXPORT_DIR, "cdr__*.csv")) +
+        glob.glob(os.path.join(EXPORT_DIR, "*.csv"))
+    )
+    if not candidates:
+        raise FileNotFoundError(f"No CSV files found in {EXPORT_DIR}")
+
+    SRC = max(candidates, key=os.path.getmtime)
+elif args.csv:
+    if not os.path.isfile(args.csv):
+        ap.error(f"Input CSV not found: {args.csv}")
+    SRC = args.csv
+else:
+    ap.error("An input CSV is required. Provide a CSV path, or use --latest to pick the newest CSV in ./export. See -h for help.")
 
 
-OUT = os.path.join(HERE, "call-details.html")
+# Output HTML uses the same name prefix as the input CSV (written alongside it)
+OUT = os.path.splitext(SRC)[0] + ".html"
 
 # Read CSV (low_memory=False avoids mixed-type DtypeWarning + is more consistent)
 df = pd.read_csv(SRC, low_memory=False)
